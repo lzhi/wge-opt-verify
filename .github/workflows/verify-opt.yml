@@ -1,0 +1,381 @@
+name: Verify WGE Optimizations
+
+on:
+  push:
+    branches:
+      - 'verify/**'
+  workflow_dispatch:
+
+jobs:
+  release-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Init coreruleset submodule
+        run: |
+          git submodule update --init --depth 1 test/test_data/coreruleset
+
+      - name: Install build toolchain and ANTLR4
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             ragel g++-13 gcc-13 ninja-build pkg-config             autoconf automake libtool zip unzip tar curl             libyajl-dev liblzma-dev libxml2-dev libcurl4-openssl-dev             libpcre3-dev python3
+          sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 100
+          sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-13 100
+          sudo update-alternatives --set gcc /usr/bin/gcc-13
+          sudo update-alternatives --set g++ /usr/bin/g++-13
+          sudo curl -fsSL https://www.antlr.org/download/antlr-4.13.2-complete.jar             -o /usr/local/lib/antlr-4.13.2-complete.jar
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/vcpkg
+          key: vcpkg-bin-ubuntu24-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          restore-keys: |
+            vcpkg-bin-ubuntu24-
+
+      - name: Setup stone-rhino/vcpkg
+        run: |
+          git clone --depth 1 https://github.com/stone-rhino/vcpkg.git /tmp/vcpkg
+          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          echo "VCPKG_ROOT=/tmp/vcpkg" >> $GITHUB_ENV
+          echo "VCPKG_DEFAULT_TRIPLET=x64-linux" >> $GITHUB_ENV
+
+      - name: Build Release (wge + test + benchmark)
+        run: |
+          cmake --preset=release
+          cmake --build build/release -t wge test wge_benchmark
+          cmake --install build/release --prefix /tmp/wge-install
+          test -f /tmp/wge-install/share/wge/proto/wge_explain_v1.proto || find /tmp/wge-install -name '*.proto'
+
+      - name: Run full GTest suite (Release)
+        run: |
+          ./build/release/test/test
+
+      - name: Validate Python companion tools and Explainability kit
+        run: |
+          python3 tools/explain_kit/validate_explain_samples.py
+          python3 -m py_compile             tools/explain_kit/validate_explain_samples.py             tools/fp_triage/generate_exemption.py             tools/schema_compiler/compile_contracts.py             tools/schema_compiler/infer_from_traffic.py             tools/l2_sidecar/server.py
+          python3 - <<'PY'
+          import sys, json, subprocess, tempfile, os
+          r = subprocess.run(
+              [sys.executable, "tools/fp_triage/generate_exemption.py",
+               "--route", "foo\" --evil\nSecRule", "--field", "a:b", "--reason", "test"],
+              capture_output=True, text=True)
+          assert r.returncode != 0 or "\nSecRule" not in r.stdout, f"Injection leaked: {r.stdout}"
+          with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+              json.dump({"routes": [{"route_id": "bad;id", "method": "GET", "path_prefix": "/api",
+                                     "fields": [{"name": "x", "type": "string"}]}]}, f)
+              p = f.name
+          r2 = subprocess.run([sys.executable, "tools/schema_compiler/compile_contracts.py", p],
+                              capture_output=True, text=True)
+          os.unlink(p)
+          assert r2.returncode != 0, f"Expected bad route_id rejection: {r2.stdout} {r2.stderr}"
+          print("PYTHON_TOOLS_SMOKE_OK")
+          PY
+
+  asan-ubsan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Init coreruleset submodule
+        run: |
+          git submodule update --init --depth 1 test/test_data/coreruleset
+
+      - name: Install build toolchain and ANTLR4
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             ragel g++-13 gcc-13 ninja-build pkg-config             autoconf automake libtool zip unzip tar curl             libyajl-dev liblzma-dev libxml2-dev libcurl4-openssl-dev             libpcre3-dev python3
+          sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 100
+          sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-13 100
+          sudo update-alternatives --set gcc /usr/bin/gcc-13
+          sudo update-alternatives --set g++ /usr/bin/g++-13
+          sudo curl -fsSL https://www.antlr.org/download/antlr-4.13.2-complete.jar             -o /usr/local/lib/antlr-4.13.2-complete.jar
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/vcpkg
+          key: vcpkg-bin-ubuntu24-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          restore-keys: |
+            vcpkg-bin-ubuntu24-
+
+      - name: Setup stone-rhino/vcpkg
+        run: |
+          git clone --depth 1 https://github.com/stone-rhino/vcpkg.git /tmp/vcpkg
+          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          echo "VCPKG_ROOT=/tmp/vcpkg" >> $GITHUB_ENV
+          echo "VCPKG_DEFAULT_TRIPLET=x64-linux" >> $GITHUB_ENV
+
+      - name: Build with ASan + UBSan
+        run: |
+          cmake -S . -B build/release-with-debug-info -G Ninja             -DCMAKE_BUILD_TYPE=RelWithDebInfo             -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"             -DCMAKE_CXX_FLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all"             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build/release-with-debug-info -t wge test wge_benchmark
+          g++ -std=c++23 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread             -Isrc benchmarks/tri_engine_bench.cc -o /tmp/tri_engine_bench_asan
+
+      - name: Run full GTest suite under ASan + UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          ./build/release-with-debug-info/test/test
+
+      - name: Run multi-threaded CRS and Tri-Engine stress under ASan + UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          ./build/release-with-debug-info/benchmarks/wge/wge_benchmark -c 4 -n 400
+          ./build/release-with-debug-info/benchmarks/wge/wge_benchmark -c 4 -n 400 --pool
+          /tmp/tri_engine_bench_asan --iters 500
+
+  tsan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Init coreruleset submodule
+        run: |
+          git submodule update --init --depth 1 test/test_data/coreruleset
+
+      - name: Install build toolchain and ANTLR4
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             ragel g++-13 gcc-13 ninja-build pkg-config             autoconf automake libtool zip unzip tar curl             libyajl-dev liblzma-dev libxml2-dev libcurl4-openssl-dev             libpcre3-dev python3
+          sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 100
+          sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-13 100
+          sudo update-alternatives --set gcc /usr/bin/gcc-13
+          sudo update-alternatives --set g++ /usr/bin/g++-13
+          sudo curl -fsSL https://www.antlr.org/download/antlr-4.13.2-complete.jar             -o /usr/local/lib/antlr-4.13.2-complete.jar
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/vcpkg
+          key: vcpkg-bin-ubuntu24-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          restore-keys: |
+            vcpkg-bin-ubuntu24-
+
+      - name: Setup stone-rhino/vcpkg
+        run: |
+          git clone --depth 1 https://github.com/stone-rhino/vcpkg.git /tmp/vcpkg
+          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          echo "VCPKG_ROOT=/tmp/vcpkg" >> $GITHUB_ENV
+          echo "VCPKG_DEFAULT_TRIPLET=x64-linux" >> $GITHUB_ENV
+
+      - name: Build with TSan
+        run: |
+          cmake -S . -B build/release-with-debug-info -G Ninja             -DCMAKE_BUILD_TYPE=RelWithDebInfo             -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"             -DCMAKE_CXX_FLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=thread"             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+          cmake --build build/release-with-debug-info -t wge test wge_benchmark
+          g++ -std=c++23 -O1 -g -Wall -Wextra -Werror -fsanitize=thread -pthread             -Isrc benchmarks/tri_engine_bench.cc -o /tmp/tri_engine_bench_tsan
+
+      - name: Run full GTest suite under TSan
+        run: |
+          cat <<'SUPP' > /tmp/tsan.supp
+          # Prebuilt vcpkg libre2.a / libabsl_*.a are not TSan-instrumented, so TSan
+          # cannot observe absl::Mutex synchronization around RE2's internal DFA cache.
+          # wge itself does not use absl::container_internal hash containers.
+          race:re2::
+          race:absl::lts_*::container_internal::
+          SUPP
+          TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1:suppressions=/tmp/tsan.supp"             ./build/release-with-debug-info/test/test
+
+      - name: Run multi-threaded CRS and Tri-Engine stress under TSan
+        run: |
+          cat <<'SUPP' > /tmp/tsan.supp
+          race:re2::
+          race:absl::lts_*::container_internal::
+          SUPP
+          TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1:suppressions=/tmp/tsan.supp"             ./build/release-with-debug-info/benchmarks/wge/wge_benchmark -c 4 -n 200
+          TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1:suppressions=/tmp/tsan.supp"             ./build/release-with-debug-info/benchmarks/wge/wge_benchmark -c 4 -n 200 --pool
+          TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1"             /tmp/tri_engine_bench_tsan --iters 500
+
+  benchmark-ab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Fetch comparison branches
+        run: |
+          git fetch origin main feat/tri-engine-syntax-ast
+          git rev-parse --short e7033ac
+          git rev-parse --short 1439887
+          git rev-parse --short 5c24634
+
+      - name: Init coreruleset submodule
+        run: |
+          git submodule update --init --depth 1 test/test_data/coreruleset
+
+      - name: Install build toolchain and ANTLR4
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             ragel g++-13 gcc-13 ninja-build pkg-config             autoconf automake libtool zip unzip tar curl             libyajl-dev liblzma-dev libxml2-dev libcurl4-openssl-dev             libpcre3-dev python3
+          sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 100
+          sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-13 100
+          sudo update-alternatives --set gcc /usr/bin/gcc-13
+          sudo update-alternatives --set g++ /usr/bin/g++-13
+          sudo curl -fsSL https://www.antlr.org/download/antlr-4.13.2-complete.jar             -o /usr/local/lib/antlr-4.13.2-complete.jar
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/vcpkg
+          key: vcpkg-bin-ubuntu24-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          restore-keys: |
+            vcpkg-bin-ubuntu24-
+
+      - name: Setup stone-rhino/vcpkg
+        run: |
+          git clone --depth 1 https://github.com/stone-rhino/vcpkg.git /tmp/vcpkg
+          /tmp/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          echo "VCPKG_ROOT=/tmp/vcpkg" >> $GITHUB_ENV
+          echo "VCPKG_DEFAULT_TRIPLET=x64-linux" >> $GITHUB_ENV
+
+      - name: Build CRS and Tri-Engine benchmark binaries (main, 1439887, 5c24634)
+        run: |
+          cp benchmarks/tri_engine_bench.cc /tmp/tri_engine_bench.cc
+          mkdir -p /tmp/bench-bins/main /tmp/bench-bins/tribase /tmp/bench-bins/wave4
+          for pair in "main:e7033ac" "tribase:1439887" "wave4:5c24634"; do
+            label="${pair%%:*}"
+            sha="${pair##*:}"
+            echo "=== Building $label ($sha) ==="
+            git checkout --detach "$sha"
+            rm -rf build/release
+            cmake --preset=release
+            cmake --build build/release -t wge wge_benchmark wge_benchmark_tcmalloc
+            cp build/release/benchmarks/wge/wge_benchmark "/tmp/bench-bins/$label/wge_benchmark"
+            cp build/release/benchmarks/wge/wge_benchmark_tcmalloc "/tmp/bench-bins/$label/wge_benchmark_tcmalloc"
+            if [ "$label" != "main" ]; then
+              g++ -std=c++23 -O2 -pthread -Isrc /tmp/tri_engine_bench.cc                 -o "/tmp/bench-bins/$label/tri_engine_bench"
+            fi
+          done
+          git checkout --detach 5c24634
+
+      - name: Run fair interleaved 3-round 4-way CRS benchmark (glibc + TCMalloc, OWASP CRS v4.3.0)
+        run: |
+          lscpu | grep -E "Model name|CPU\(s\)|Thread|Core|L[123]d?" || true
+          python3 - <<'PYEOF'
+          import re, statistics, subprocess, time
+
+          configs = [
+              ("main", "e7033ac", "main", []),
+              ("tri-base", "1439887", "tribase", []),
+              ("w4-fresh", "5c24634", "wave4", []),
+              ("w4-pool", "5c24634", "wave4", ["--pool"]),
+          ]
+          allocators = [("glibc", "wge_benchmark"), ("tcmalloc", "wge_benchmark_tcmalloc")]
+          rounds = 3
+          concurrency = "4"
+          count = "50000"
+
+          results = {alloc: {lbl: [] for lbl, _, _, _ in configs} for alloc, _ in allocators}
+          startups = {alloc: {lbl: [] for lbl, _, _, _ in configs} for alloc, _ in allocators}
+          latencies = {alloc: {lbl: [] for lbl, _, _, _ in configs} for alloc, _ in allocators}
+
+          for alloc, bin_name in allocators:
+              print(f"\n================ {alloc.upper()} (c={concurrency}, n={count}) ================", flush=True)
+              for r in range(1, rounds + 1):
+                  order = configs[(r - 1) % len(configs):] + configs[:(r - 1) % len(configs)]
+                  for lbl, sha, bindir, extra in order:
+                      cmd = [f"/tmp/bench-bins/{bindir}/{bin_name}", "-c", concurrency, "-n", count] + extra
+                      t0 = time.monotonic()
+                      out = subprocess.check_output(cmd, text=True)
+                      wall_ms = int((time.monotonic() - t0) * 1000)
+                      m = re.search(r"QPS:([0-9.]+)", out)
+                      t = re.search(r"Total time:\s*([0-9]+)ms", out)
+                      lm = re.search(r"Latency \(us\): P50=([0-9.]+) P95=([0-9.]+) P99=([0-9.]+)", out)
+                      qps = float(m.group(1))
+                      ms = int(t.group(1)) if t else 0
+                      startup_ms = max(0, wall_ms - ms)
+                      results[alloc][lbl].append(qps)
+                      startups[alloc][lbl].append(startup_ms)
+                      lat_str = ""
+                      if lm:
+                          p50, p95, p99 = float(lm.group(1)), float(lm.group(2)), float(lm.group(3))
+                          latencies[alloc][lbl].append((p50, p95, p99))
+                          lat_str = f" | P50={p50:.1f}us P95={p95:.1f}us P99={p99:.1f}us"
+                      print(f"Round {r} | {alloc:8s} | {lbl:8s} ({sha}) | bench={ms:5d}ms wall={wall_ms:5d}ms startup={startup_ms:4d}ms | QPS: {qps:10.3f}{lat_str}", flush=True)
+
+          print("\n================ CRS SUMMARY ================", flush=True)
+          for alloc, _ in allocators:
+              print(f"\n--- {alloc.upper()} (3-round interleaved, c={concurrency}, n={count}, OWASP CRS v4.3.0) ---")
+              main_mean = statistics.mean(results[alloc]["main"])
+              base_mean = statistics.mean(results[alloc]["tri-base"])
+              for lbl, sha, _, _ in configs:
+                  vals = results[alloc][lbl]
+                  mean_v = statistics.mean(vals)
+                  med_v = statistics.median(vals)
+                  s_mean = statistics.mean(startups[alloc][lbl])
+                  vs_main = ((mean_v - main_mean) / main_mean) * 100.0
+                  vs_base = ((mean_v - base_mean) / base_mean) * 100.0
+                  lat_summary = ""
+                  if latencies[alloc][lbl]:
+                      p50m = statistics.mean(x[0] for x in latencies[alloc][lbl])
+                      p95m = statistics.mean(x[1] for x in latencies[alloc][lbl])
+                      p99m = statistics.mean(x[2] for x in latencies[alloc][lbl])
+                      lat_summary = f" | P50={p50m:.1f}us P95={p95m:.1f}us P99={p99m:.1f}us"
+                  print(f"{lbl:8s} ({sha}): rounds={[round(v, 1) for v in vals]} | mean={mean_v:.1f} QPS | median={med_v:.1f} QPS | startup~{s_mean:.0f}ms | vs main={vs_main:+.2f}% | vs 1439887={vs_base:+.2f}%{lat_summary}")
+          PYEOF
+
+      - name: Run fair interleaved 3-round Tri-Engine micro-benchmark A/B (1439887 vs 5c24634)
+        run: |
+          python3 - <<'PYEOF'
+          import re, statistics, subprocess
+
+          bins = [("tri-base", "1439887", "/tmp/bench-bins/tribase/tri_engine_bench"),
+                  ("wave4", "5c24634", "/tmp/bench-bins/wave4/tri_engine_bench")]
+          rounds = 3
+          order_names = []
+          data = {"tri-base": {}, "wave4": {}}
+
+          for r in range(1, rounds + 1):
+              seq = bins if (r % 2 == 1) else list(reversed(bins))
+              for lbl, sha, path in seq:
+                  out = subprocess.check_output([path], text=True)
+                  for line in out.splitlines():
+                      m = re.match(r"BENCH\s+(\S+)\s+iters=(\d+)\s+ns_op=([0-9.]+)\s+ops_s=(\d+)", line)
+                      if m:
+                          name, ns, ops = m.group(1), float(m.group(3)), int(m.group(4))
+                          if name not in order_names:
+                              order_names.append(name)
+                          data[lbl].setdefault(name, []).append((ns, ops))
+
+          print("\n================ TRI-ENGINE MICRO-BENCH A/B (3-round interleaved, 1439887 vs 5c24634) ================")
+          print(f"{'Benchmark':26s} | {'1439887 ns/op':>14s} | {'Wave4 ns/op':>12s} | {'Speedup':>9s} | {'Wave4 ops/s':>13s}")
+          print("-" * 86)
+          for name in order_names:
+              b_ns = statistics.mean(x[0] for x in data["tri-base"][name])
+              w_ns = statistics.mean(x[0] for x in data["wave4"][name])
+              w_ops = statistics.mean(x[1] for x in data["wave4"][name])
+              speedup = (b_ns / w_ns) if w_ns > 0 else 0.0
+              print(f"{name:26s} | {b_ns:14.1f} | {w_ns:12.1f} | {speedup:8.2f}x | {w_ops:13.0f}")
+          PYEOF
